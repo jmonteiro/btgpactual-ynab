@@ -1,0 +1,98 @@
+#!/usr/bin/env ruby
+
+require "bundler/inline"
+
+gemfile do
+  source "https://rubygems.org"
+  gem "csv"
+  gem "poppler" # brew install poppler
+  gem "thor"
+end
+
+class BtgpactualYnab < Thor
+  MONTH_MAP = {
+    "Jan" => 1,
+    "Fev" => 2,
+    "Mar" => 3,
+    "Abr" => 4,
+    "Mai" => 5,
+    "Jun" => 6,
+    "Jul" => 7,
+    "Ago" => 8,
+    "Set" => 9,
+    "Out" => 10,
+    "Nov" => 11,
+    "Dez" => 12
+  }
+
+  desc "converter INPUT_FILE OUTPUT_FILE", "Lê um arquivo PDF de cartão do BTG Pactual e exporta para YNAB"
+  def converter(input_file, output_file)
+    year = 2024
+
+    unless File.exist?(input_file)
+      puts "File not found: #{input_file}"
+      exit(1)
+    end
+
+    document = Poppler::Document.new(input_file)
+
+    records = []
+    unknown_amounts = []
+    unknown_payees = []
+
+    # Ignores first and last pages
+    extracted = (1...(document.size - 1)).map do |page_number|
+      document[page_number].get_text.then do |text|
+        text.match(/\nTotal do cartão: R\$ [\d.,]+\nR\$ [\d.,]+\n(.+)\nTaxas e encargos\n/mi).then do |match|
+          match[1]
+            .gsub(/([^\n]{1})(\d{2} [A-Za-z]{3})/, "\\1\n\\2")
+            .gsub(/(\d{2} [A-Za-z]{3})([^\n]{1})/, "\\1\n\\2")
+            .gsub(/([^\n]{1})(R\$ [\d\.]+,\d{2})/, "\\1\n\\2")
+            .gsub(/(R\$ [\d\.]+,\d{2})([^\n]{1})/, "\\1\n\\2")
+            .split("\n")
+        end
+      end
+    end.flatten
+
+    extracted.each do |value|
+      if value.match(/\A\d{2} [A-Z][a-z]{2}\z/)
+        records << {
+          date: value.split(" ").then { |day, month| Date.new(year, MONTH_MAP[month], day.to_i) }
+        }
+      elsif value.match(/\AR\$ [\d\.]+,\d{2}\z/)
+        amount = value.gsub("R$ ", "").gsub(".", "").gsub(",", ".").to_f * -1
+
+        if records&.last&.has_key?(:date) && records&.last&.has_key?(:payee) && !records&.last&.has_key?(:amount)
+          records.last[:amount] = amount
+        else
+          unknown_amounts << amount
+        end
+      elsif value.is_a?(String)
+        if records&.last&.has_key?(:date) && !records&.last&.has_key?(:payee) && !records&.last&.has_key?(:amount)
+          value.split(" (").then do |match|
+            records.last[:payee] = match[0]
+            records.last[:memo] = match[1]&.gsub(")", "")
+          end
+        else
+          unknown_payees << value
+        end
+      end
+    end
+
+    records.reject { |record| record.has_key?(:amount) }.each do |record|
+      record[:amount] = unknown_amounts.shift if unknown_amounts.any?
+    end
+
+    CSV.open(output_file, "w", col_sep: ",", write_headers: true, headers: ["Date", "Payee", "Memo", "Amount"]) do |output|
+      records.each do |record|
+        output << record.values_at(:date, :payee, :memo, :amount)
+      end
+    end
+
+    puts "Records: #{records.size}"
+    puts "Unknown amounts: #{unknown_amounts.inspect}"
+    puts "Unknown payees: #{unknown_payees.inspect}"
+  end
+end
+
+BtgpactualYnab.start(ARGV)
